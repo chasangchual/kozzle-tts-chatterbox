@@ -13,6 +13,7 @@ Usage:
 
 import csv
 import logging
+import time
 from pathlib import Path
 
 import typer
@@ -27,7 +28,8 @@ from rich.progress import (
 from rich.table import Table
 
 from kozzle_tts.config import Settings, TTSConfig
-from kozzle_tts.database import Database
+from kozzle_tts.database import Database, DatabaseError
+from kozzle_tts.profiling import ProfilingLogger
 from kozzle_tts.tts import TTSModel
 
 logging.basicConfig(
@@ -104,10 +106,10 @@ def param_label(name: str, value: float) -> str:
     return f"{prefix}{digits}"
 
 
-def build_combo_filename(params: dict[str, float], suffix: str) -> str:
-    """Build a hashed filename like e02_t04_c02_r04_p02_m02_word.wav."""
+def build_combo_filename(params: dict[str, float], public_id: str, suffix: str) -> str:
+    """Build a filename like e02_t04_c02_r04_p02_m02_{public_id}_word.wav."""
     parts = [param_label(n, params[n]) for n in PARAM_NAMES]
-    return "_".join(parts) + f"_{suffix}.wav"
+    return "_".join(parts) + f"_{public_id}_{suffix}.wav"
 
 
 class ExperimentProcessor:
@@ -130,6 +132,17 @@ class ExperimentProcessor:
         self.tts = TTSModel()
         self.results: list[dict[str, object]] = []
 
+        # Profiling counters
+        self._succeeded_words = 0
+        self._failed_words = 0
+        self._skipped_words = 0
+        self._succeeded_examples = 0
+        self._failed_examples = 0
+        self._skipped_examples = 0
+        self._total_attempts = 0
+        self._total_generation_time = 0.0
+        self._total_example_count = 0
+
     def run(self) -> None:
         """Execute the full L49 experiment."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -138,49 +151,70 @@ class ExperimentProcessor:
 
         self._print_experiment_table(oa)
 
-        console.print("[bold blue]Loading TTS model...[/]")
-        self.tts.load()
-        console.print("[green]Model loaded successfully[/]")
+        with ProfilingLogger(self.output_dir) as prof:
+            self._prof = prof
+            run_start = time.monotonic()
 
-        console.print("[bold blue]Fetching words from database...[/]")
-        words = self.db.get_kor_words(subset=self.subset, resume_from=self.resume_from)
-        console.print(f"[green]Found {len(words)} words to process[/]")
+            console.print("[bold blue]Loading TTS model...[/]")
+            self.tts.load()
+            console.print("[green]Model loaded successfully[/]")
 
-        if not words:
-            console.print("[yellow]No words found to process[/]")
-            return
+            console.print("[bold blue]Fetching words from database...[/]")
+            words = self.db.get_kor_words(subset=self.subset, resume_from=self.resume_from)
+            console.print(f"[green]Found {len(words)} words to process[/]")
 
-        total_generations = len(oa) * len(words)
-        console.print(
-            f"[bold]L49 experiment: {len(oa)} combos × {len(words)} words "
-            f"= {total_generations} generations[/]"
-        )
+            if not words:
+                console.print("[yellow]No words found to process[/]")
+                return
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-            TimeElapsedColumn(),
-            console=console,
-        ) as progress:
-            combo_task = progress.add_task("[cyan]Combos", total=len(oa))
+            total_generations = len(oa) * len(words)
+            console.print(
+                f"[bold]L49 experiment: {len(oa)} combos × {len(words)} words "
+                f"= {total_generations} generations[/]"
+            )
 
-            for combo_idx, levels in enumerate(oa):
-                params = {PARAM_NAMES[c]: PARAM_LEVELS[c][levels[c]] for c in range(6)}
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+                TimeElapsedColumn(),
+                console=console,
+            ) as progress:
+                combo_task = progress.add_task("[cyan]Combos", total=len(oa))
 
-                progress.update(
-                    combo_task,
-                    description=f"[cyan]Combo {combo_idx + 1}/{len(oa)}",
-                )
+                for combo_idx, levels in enumerate(oa):
+                    params = {PARAM_NAMES[c]: PARAM_LEVELS[c][levels[c]] for c in range(6)}
 
-                self._run_combo(combo_idx, params, words, progress)
-                progress.update(combo_task, advance=1)
+                    progress.update(
+                        combo_task,
+                        description=f"[cyan]Combo {combo_idx + 1}/{len(oa)}",
+                    )
+
+                    self._run_combo(combo_idx, params, words, progress)
+                    progress.update(combo_task, advance=1)
+
+            run_wall = time.monotonic() - run_start
+
+            prof.log_summary(
+                total_words=len(oa) * len(words),
+                total_examples=self._total_example_count,
+                succeeded_words=self._succeeded_words,
+                succeeded_examples=self._succeeded_examples,
+                failed_words=self._failed_words,
+                failed_examples=self._failed_examples,
+                skipped_words=self._skipped_words,
+                skipped_examples=self._skipped_examples,
+                total_wall_time_s=run_wall,
+                total_generation_time_s=self._total_generation_time,
+                total_attempts=self._total_attempts,
+            )
 
         self._write_results_csv()
         console.print(
             f"[bold green]Experiment complete![/] Results → {self.output_dir / 'experiment_results.csv'}"
         )
+        console.print(f"[dim]Profiling log: {prof.path}[/]")
 
     def _run_combo(
         self,
@@ -200,7 +234,15 @@ class ExperimentProcessor:
         for word in words:
             self._generate_word(word, tts_config, params, suffix, progress)
 
-            examples = self.db.get_examples_for_word(word.id)
+            try:
+                examples = self.db.get_examples_for_word(word.id)
+            except DatabaseError as e:
+                logger.error("Failed to fetch examples for word %s: %s", word.id, e)
+                progress.console.print(
+                    f"  [red]✗[/] {suffix} failed to fetch examples: {e}",
+                )
+                continue
+
             for example in examples:
                 self._generate_example(
                     example,
@@ -219,27 +261,64 @@ class ExperimentProcessor:
         progress: Progress,
     ) -> None:
         """Generate audio for a word with experiment params."""
-        filename = build_combo_filename(params, "word")
+        filename = build_combo_filename(params, str(word.public_id), "word")
         output_path = self.output_dir / filename
 
+        t0 = time.monotonic()
         try:
             result_path = self.tts.generate_audio(word.lemma, output_path, config)
-            duration = self._get_duration(result_path)
-            self.results.append(
-                {
-                    "combo_idx": int(suffix.replace("combo", "")),
-                    "filename": filename,
-                    "word_id": word.id,
-                    "lemma": word.lemma,
-                    "type": "word",
-                    **params,
-                    "duration_seconds": round(duration, 3),
-                }
+            wall = time.monotonic() - t0
+            gen_result = self.tts.last_result
+
+            if gen_result and gen_result.skipped:
+                self._skipped_words += 1
+                status = "skipped"
+                progress.console.print(f"  [dim]⊘[/] {suffix} word: {word.lemma} (skipped)")
+            else:
+                self._succeeded_words += 1
+                status = "succeeded"
+                duration = self._get_duration(result_path)
+                self.results.append(
+                    {
+                        "combo_idx": int(suffix.replace("combo", "")),
+                        "filename": filename,
+                        "word_id": word.id,
+                        "lemma": word.lemma,
+                        "type": "word",
+                        **params,
+                        "duration_seconds": round(duration, 3),
+                    }
+                )
+                progress.console.print(f"  [green]✓[/] {suffix} word: {word.lemma}")
+
+            if gen_result:
+                self._total_attempts += gen_result.attempts
+                self._total_generation_time += gen_result.total_generation_time_s
+
+            self._prof.log_word(
+                word_id=word.id,
+                public_id=str(word.public_id),
+                lemma=word.lemma,
+                status=status,
+                attempts=gen_result.attempts if gen_result else 0,
+                audio_duration_s=gen_result.audio_duration_s if gen_result else None,
+                wall_time_s=wall,
             )
-            progress.console.print(f"  [green]✓[/] {suffix} word: {word.lemma}")
         except Exception as e:
+            wall = time.monotonic() - t0
+            self._failed_words += 1
             logger.error("Failed combo %s word %s: %s", suffix, word.lemma, e)
             progress.console.print(f"  [red]✗[/] {suffix} word: {word.lemma} — {e}")
+            self._prof.log_word(
+                word_id=word.id,
+                public_id=str(word.public_id),
+                lemma=word.lemma,
+                status="failed",
+                attempts=0,
+                audio_duration_s=None,
+                wall_time_s=wall,
+                error=str(e),
+            )
 
     def _generate_example(
         self,
@@ -250,27 +329,69 @@ class ExperimentProcessor:
         progress: Progress,
     ) -> None:
         """Generate audio for an example sentence with experiment params."""
-        filename = build_combo_filename(params, "example")
+        self._total_example_count += 1
+        filename = build_combo_filename(params, str(example.public_id), "example")
         output_path = self.output_dir / filename
 
+        t0 = time.monotonic()
         try:
             result_path = self.tts.generate_audio(example.text, output_path, config)
-            duration = self._get_duration(result_path)
-            self.results.append(
-                {
-                    "combo_idx": int(suffix.replace("combo", "")),
-                    "filename": filename,
-                    "word_id": example.kor_word_id,
-                    "lemma": example.text[:30],
-                    "type": "example",
-                    **params,
-                    "duration_seconds": round(duration, 3),
-                }
+            wall = time.monotonic() - t0
+            gen_result = self.tts.last_result
+
+            if gen_result and gen_result.skipped:
+                self._skipped_examples += 1
+                status = "skipped"
+                progress.console.print(
+                    f"  [dim]⊘[/] {suffix} example: {example.text[:30]}... (skipped)"
+                )
+            else:
+                self._succeeded_examples += 1
+                status = "succeeded"
+                duration = self._get_duration(result_path)
+                self.results.append(
+                    {
+                        "combo_idx": int(suffix.replace("combo", "")),
+                        "filename": filename,
+                        "word_id": example.kor_word_id,
+                        "lemma": example.text[:30],
+                        "type": "example",
+                        **params,
+                        "duration_seconds": round(duration, 3),
+                    }
+                )
+                progress.console.print(f"  [green]✓[/] {suffix} example: {example.text[:30]}...")
+
+            if gen_result:
+                self._total_attempts += gen_result.attempts
+                self._total_generation_time += gen_result.total_generation_time_s
+
+            self._prof.log_example(
+                example_id=example.id,
+                public_id=str(example.public_id),
+                kor_word_id=example.kor_word_id,
+                text=example.text,
+                status=status,
+                attempts=gen_result.attempts if gen_result else 0,
+                audio_duration_s=gen_result.audio_duration_s if gen_result else None,
+                wall_time_s=wall,
             )
-            progress.console.print(f"  [green]✓[/] {suffix} example: {example.text[:30]}...")
         except Exception as e:
+            wall = time.monotonic() - t0
+            self._failed_examples += 1
             logger.error("Failed combo %s example: %s", suffix, str(e))
             progress.console.print(f"  [red]✗[/] {suffix} example — {e}")
+            self._prof.log_example(
+                example_id=example.id,
+                public_id=str(example.public_id),
+                kor_word_id=example.kor_word_id,
+                text=example.text,
+                status="failed",
+                attempts=0,
+                audio_duration_s=None,
+                wall_time_s=wall,
+                error=str(e),
+            )
 
     def _get_duration(self, path: Path) -> float:
         """Get duration of a WAV file in seconds."""

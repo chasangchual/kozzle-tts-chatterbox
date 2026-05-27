@@ -1,6 +1,10 @@
 """ChatterBox TTS wrapper."""
 
+from __future__ import annotations
+
 import logging
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -11,14 +15,26 @@ from kozzle_tts.config import TTSConfig
 logger = logging.getLogger(__name__)
 
 _MIN_DURATION_RATE = 0.065
-_RETRY_TEMPERATURE = 0.5
 _MIN_DURATION_FLOOR = 0.5
+_MAX_TTS_RETRIES = 3
+_RETRY_TEMPERATURE = 0.5
 
 
 class TTSError(Exception):
     """TTS-related error."""
 
     pass
+
+
+@dataclass
+class GenerationResult:
+    """Result metadata from a single generate_audio call."""
+
+    attempts: int = 0
+    audio_duration_s: float = 0.0
+    total_generation_time_s: float = 0.0
+    skipped: bool = False
+    per_attempt: list[dict] = field(default_factory=list)
 
 
 class TTSModel:
@@ -33,6 +49,7 @@ class TTSModel:
         self._model = None
         self._device = device
         self._config: TTSConfig | None = None
+        self.last_result: GenerationResult | None = None
 
     def _get_device(self) -> str:
         """Determine the best available device."""
@@ -78,70 +95,126 @@ class TTSModel:
         text: str,
         output_path: Path,
         config: TTSConfig,
+        skip_existing: bool = True,
     ) -> Path:
         """Generate audio for text and save to file.
+
+        After this call, ``self.last_result`` holds a :class:`GenerationResult`
+        with timing and retry metadata for the most recent generation.
 
         Args:
             text: Text to synthesize.
             output_path: Path to save the audio file.
             config: TTS configuration.
+            skip_existing: If True, skip generation when output file already exists.
 
         Returns:
             Path to the saved audio file.
         """
+        if skip_existing and output_path.exists():
+            logger.info("Skipping existing file: %s", output_path)
+            self.last_result = GenerationResult(skipped=True)
+            return output_path
+
         if self._model is None:
             self.load()
 
-        wav = self._generate_with_retry(text, config)
+        wav, result = self._generate_with_retry(text, config)
+        self.last_result = result
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         ta.save(str(output_path), wav, self.sample_rate)
 
         return output_path
 
-    def _generate_with_retry(self, text: str, config: TTSConfig):
-        """Generate audio, retrying with lower temperature if output seems truncated."""
-        wav = self._generate(text, config)
-        duration = wav.shape[-1] / self.sample_rate
+    def _generate_with_retry(self, text: str, config: TTSConfig) -> tuple[object, GenerationResult]:
+        """Generate audio, retrying up to _MAX_TTS_RETRIES times if truncated.
+
+        Strategy:
+          - Attempt 1: original config
+          - Attempt 2: re-roll with same config (model is non-deterministic)
+          - Attempt 3+: lower temperature to _RETRY_TEMPERATURE
+
+        Keeps the best (longest duration) result across all attempts.
+
+        Returns:
+            (wav_tensor, GenerationResult) — the best wav and profiling metadata.
+        """
         min_duration = self._estimate_min_duration(text)
+        best_wav = None
+        best_duration = 0.0
+        result = GenerationResult()
 
-        logger.info(
-            "Generated audio: text=%r (%d chars), duration=%.2fs, min_expected=%.2fs",
-            text[:50],
-            len(text),
-            duration,
-            min_duration,
-        )
-
-        if duration < min_duration:
-            logger.warning(
-                "Audio may be truncated: got %.2fs for %d chars (expected >= %.2fs). "
-                "Retrying with temperature=%.1f",
-                duration,
-                len(text),
-                min_duration,
-                _RETRY_TEMPERATURE,
-            )
-            retry_config = config.model_copy(update={"temperature": _RETRY_TEMPERATURE})
-            wav = self._generate(text, retry_config)
-            retry_duration = wav.shape[-1] / self.sample_rate
-
-            logger.info(
-                "Retry result: duration=%.2fs (previous=%.2fs, expected>=%.2fs)",
-                retry_duration,
-                duration,
-                min_duration,
-            )
-
-            if retry_duration <= duration:
-                logger.warning(
-                    "Retry did not improve duration (%.2fs <= %.2fs), keeping retry result anyway",
-                    retry_duration,
-                    duration,
+        for attempt in range(1, _MAX_TTS_RETRIES + 1):
+            if attempt <= 2:
+                attempt_config = config
+            else:
+                attempt_config = config.model_copy(
+                    update={"temperature": _RETRY_TEMPERATURE},
                 )
 
+            t0 = time.monotonic()
+            wav = self._generate(text, attempt_config)
+            gen_time = time.monotonic() - t0
+
+            duration = wav.shape[-1] / self.sample_rate
+            truncated = duration < min_duration
+
+            result.per_attempt.append(
+                {
+                    "attempt": attempt,
+                    "audio_duration_s": round(duration, 3),
+                    "generation_time_s": round(gen_time, 3),
+                    "temperature": attempt_config.temperature,
+                    "truncated": truncated,
+                }
+            )
+            result.total_generation_time_s += gen_time
+
+            logger.info(
+                "TTS attempt %d/%d: text=%r (%d chars), duration=%.2fs, "
+                "min_expected=%.2fs, temp=%.2f, gen_time=%.2fs",
+                attempt,
+                _MAX_TTS_RETRIES,
+                text[:50],
+                len(text),
+                duration,
+                min_duration,
+                attempt_config.temperature,
+                gen_time,
+            )
+
+            if duration > best_duration:
+                best_wav = wav
+                best_duration = duration
+
+            if best_duration >= min_duration:
+                break
+
+            if attempt < _MAX_TTS_RETRIES:
+                logger.warning(
+                    "Audio may be truncated (%.2fs < %.2fs). Retrying (%d/%d)...",
+                    best_duration,
+                    min_duration,
+                    attempt + 1,
+                    _MAX_TTS_RETRIES,
+                )
+
+        if best_duration < min_duration:
+            logger.warning(
+                "All %d attempts produced short audio for %r: best=%.2fs, expected>=%.2fs",
+                _MAX_TTS_RETRIES,
+                text[:50],
+                best_duration,
+                min_duration,
+            )
+
+        result.attempts = len(result.per_attempt)
+        result.audio_duration_s = best_duration
+        result.total_generation_time_s = round(result.total_generation_time_s, 3)
+
         self._cleanup_gpu()
-        return wav
+        return best_wav, result
 
     def _generate(self, text: str, config: TTSConfig):
         """Call the model's generate method with the given config."""
@@ -166,6 +239,8 @@ class TTSModel:
         """Release unused GPU memory between generations."""
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        elif hasattr(torch, "mps") and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
 
     def generate_word_audio(
         self,
